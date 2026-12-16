@@ -1,0 +1,45 @@
+name: Actualizar props
+
+on:
+  schedule:
+    - cron: "0 11 * * *"     # diario a las 11:00 UTC (5:00 en la CDMX)
+  workflow_dispatch:          # botÃ³n "Run workflow" en la pestaÃ±a Actions
+
+permissions:
+  contents: write             # para poder hacer commit del JSON
+
+concurrency:
+  group: actualizar-props     # nunca dos corridas al mismo tiempo
+  cancel-in-progress: false
+
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Bajar el repo
+        uses: actions/checkout@v5
+
+      - name: Instalar Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.15"
+          cache: pip
+
+      - name: Instalar paquetes
+        run: pip install -r requirements.txt
+
+      - name: Generar props_jugadores.json
+        run: python actualizar_props.py
+
+      - name: Commit solo si cambiÃ³
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898273+github-actions[bot]@users.noreply.github.com"
+          git add props_jugadores.json
+          if git diff --cached --quiet; then
+            echo "props_jugadores.json no cambiÃ³: no hay commit."
+          else
+            git commit -m "Actualizar props_jugadores.json ($(date -u +'%Y-%m-%d'))"
+            git push
+          fi
