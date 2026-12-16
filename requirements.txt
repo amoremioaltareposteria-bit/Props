@@ -1,0 +1,4 @@
+# Solo para actualizar_props.py (GitHub Actions). Mismas versiones que el requirements.txt del proyecto.
+polars==2.2.0
+nflreadpy==0.1.5
+tzdata==2026.6
