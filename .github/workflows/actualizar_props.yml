@@ -3,7 +3,8 @@ name: Actualizar props
 on:
   schedule:
     - cron: "0 11 * * *"     # diario a las 11:00 UTC (5:00 en la CDMX)
-  workflow_dispatch:          # botÃ³n "Run workflow" en la pestaÃ±a Actions
+    - cron: "0 15 * * 0"     # domingo 15:00 UTC (9:00 CDMX): pronóstico y lesionados del mismo día de partidos
+  workflow_dispatch:          # botón "Run workflow" en la pestaña Actions
 
 permissions:
   contents: write             # para poder hacer commit del JSON
@@ -29,16 +30,18 @@ jobs:
       - name: Instalar paquetes
         run: pip install -r requirements.txt
 
+      # Necesita estadios.csv en la raíz del repo (junto a actualizar_props.py) para el clima.
+      # Si nflverse o Open-Meteo fallan, el script sigue sin ese ajuste y lo anota en ajustes_semana.fuentes.
       - name: Generar props_jugadores.json
         run: python actualizar_props.py
 
-      - name: Commit solo si cambiÃ³
+      - name: Commit solo si cambió
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898273+github-actions[bot]@users.noreply.github.com"
           git add props_jugadores.json
           if git diff --cached --quiet; then
-            echo "props_jugadores.json no cambiÃ³: no hay commit."
+            echo "props_jugadores.json no cambió: no hay commit."
           else
             git commit -m "Actualizar props_jugadores.json ($(date -u +'%Y-%m-%d'))"
             git push
