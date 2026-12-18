@@ -27,6 +27,12 @@ Uso:
     python actualizar_props.py --forzar             # escribe aunque solo cambie la hora
     python actualizar_props.py --semana 16          # ajustes de la semana 16 (por defecto, la actual)
     python actualizar_props.py --sin-semana-nflverse --sin-clima   # el JSON de antes, sin ajustes
+    python actualizar_props.py --lineas                            # + líneas de The Odds API (gasta créditos)
+    python actualizar_props.py --lineas --lineas-partidos KC,LA@SF # solo esos partidos
+
+Líneas de mercado (18 dic, lineas_mercado.py, llave en la variable de entorno ODDS_API_KEY): llave nueva
+"lineas_mercado". Sin --lineas no se consulta, y si el JSON anterior trae líneas de la MISMA semana se
+conservan. Si la API falla o no hay llave, el JSON queda igual que sin líneas y se anota en fuentes.
 
 Si el JSON nuevo es igual al que ya existe (sin contar la llave "generado"), NO se reescribe:
 así GitHub Actions solo hace commit cuando hay datos nuevos (el pronóstico del clima cambia seguido).
@@ -38,6 +44,7 @@ import argparse
 import csv
 import json
 import re
+import sys
 import unicodedata
 import urllib.parse
 import urllib.request
@@ -46,6 +53,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import polars as pl
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lineas_mercado                     # noqa: E402  (módulo del robot, junto a este archivo; no es del proyecto)
 
 # ---------------------------------------------------------------------------
 # Configuración (valores iniciales; los argumentos de terminal los cambian).
@@ -155,6 +165,7 @@ PROPS_POR_POSICION = {"QB": ("att", "cmp", "pyd", "ptd", "int", "car", "ryd"),
                       "RB": ("car", "ryd", "rtd", "tgt", "rec", "recyd"),
                       "WR": ("tgt", "rec", "recyd", "rectd"),
                       "TE": ("tgt", "rec", "recyd", "rectd")}
+LLAVE_LINEAS = "lineas_mercado"          # líneas de The Odds API (lineas_mercado.py), solo con --lineas
 LLAVE_AJUSTES = "ajustes_semana"
 # 18 dic: clima_aplicado y qb_cambio son verdadero/falso (los lee index.html); los textos van en
 # clima_detalle y nota. qb_semana / jugador_fuera quedan vacíos ("") cuando no aplica.
@@ -722,10 +733,14 @@ def escribir_si_cambio(datos: dict, ruta, forzar: bool = False) -> bool:
 def generar(ruta=SALIDA, n_temporadas: int = TEMPORADAS, temporada_actual: int | None = None,
             ahora: datetime | None = None, descargar_stats=None, descargar_calendario=None,
             forzar: bool = False, semana_nflverse: bool = True, clima: bool = True, semana: int | None = None,
-            descargar_depth=None, descargar_lesiones=None, obtener_clima=None, ruta_estadios=ESTADIOS) -> dict:
+            descargar_depth=None, descargar_lesiones=None, obtener_clima=None, ruta_estadios=ESTADIOS,
+            lineas: bool = False, lineas_partidos=None, llave_odds: str | None = None, descargar_odds=None) -> dict:
     """Descarga, arma y (si cambió) escribe el JSON. descargar_* / obtener_clima: para pruebas sin internet.
     semana_nflverse / clima: ajustes de la semana (False los dos = el JSON de antes, sin "ajustes_semana").
-    semana: semana de los ajustes (por defecto, la semana actual del calendario)."""
+    semana: semana de los ajustes (por defecto, la semana actual del calendario).
+    lineas: consulta The Odds API (gasta créditos; la llave sale de ODDS_API_KEY). Sin lineas, si el JSON
+    anterior ya trae lineas_mercado de la MISMA semana, se conservan (la corrida diaria no gasta créditos).
+    lineas_partidos: ["KC", "LA@KC"] para limitar los partidos consultados."""
     necesita_nfl = (temporada_actual is None or descargar_stats is None or descargar_calendario is None
                     or (semana_nflverse and (descargar_depth is None or descargar_lesiones is None)))
     if necesita_nfl:
@@ -771,14 +786,45 @@ def generar(ruta=SALIDA, n_temporadas: int = TEMPORADAS, temporada_actual: int |
             "semana": sem, "cols": list(COLUMNAS_AJUSTES),
             "filas": filas_ajustes(datos, cal, sem, semana_nfl if semana_nflverse else None, clima_eq, regla),
             "fuentes": fuentes, "avisos": avisos}
+
+    # Líneas de mercado (The Odds API): si algo falla, el JSON queda igual que sin ellas y se anota en fuentes
+    if lineas:
+        pendientes = [{"local": p["home_team"], "visitante": p["away_team"]} for p in cal.filter(
+            (pl.col("game_type") == TIPO_PARTIDO) & (pl.col("week") == sem) & pl.col("home_score").is_null()).to_dicts()]
+        try:
+            lm, estado = lineas_mercado.obtener_lineas(pendientes, datos["jugadores"], llave=llave_odds,
+                                                      limitar=lineas_partidos,
+                                                      descargar=descargar_odds or lineas_mercado.descargar)
+        except Exception as e:        # obtener_lineas no debería lanzar; por si acaso, sin texto que traiga la llave
+            lm, estado = None, f"falló ({type(e).__name__}): sin líneas de mercado"
+        fuentes["lineas_mercado"] = estado
+        if lm is not None:
+            datos[LLAVE_LINEAS] = {"semana": sem, **lm, "estado": estado}
+        elif (previo := _lineas_previas(ruta, sem)) is not None:
+            datos[LLAVE_LINEAS] = previo
+            fuentes["lineas_mercado"] = estado + "; se conservan las de la corrida anterior (misma semana)"
+    else:
+        previo = _lineas_previas(ruta, sem)
+        if previo is not None:
+            datos[LLAVE_LINEAS] = previo
+            fuentes["lineas_mercado"] = "sin consulta (no gasta créditos): se conservan las de la corrida anterior"
     cambio = escribir_si_cambio(datos, ruta, forzar)
     aj = datos.get(LLAVE_AJUSTES, {})
     return {"ruta": str(ruta), "cambio": cambio, "temporadas": temporadas,
             "semana_actual": datos["semana_actual"], "jugadores": len(datos["jugadores"]),
             "juegos": len(datos["juegos"]), "equipos_titulares": len(datos["titulares"]),
             "partidos": len(datos["partidos"]), "semana_ajustes": aj.get("semana"),
-            "filas_ajustes": len(aj.get("filas", [])), "fuentes": aj.get("fuentes", {}),
-            "avisos": aj.get("avisos", [])}
+            "filas_ajustes": len(aj.get("filas", [])), "fuentes": fuentes,
+            "avisos": aj.get("avisos", []), "filas_lineas": len(datos.get(LLAVE_LINEAS, {}).get("filas", []))}
+
+
+def _lineas_previas(ruta, semana):
+    """lineas_mercado del JSON que ya existe, solo si son de la misma semana (si no, None)."""
+    try:
+        previo = json.loads(Path(ruta).read_text(encoding="utf-8")).get(LLAVE_LINEAS)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return previo if isinstance(previo, dict) and previo.get("semana") == semana else None
 
 
 def main(argv=None):
@@ -790,9 +836,15 @@ def main(argv=None):
     p.add_argument("--semana", type=int, default=None, help="semana de los ajustes (por defecto, la actual)")
     p.add_argument("--sin-semana-nflverse", action="store_true", help="sin QB1 ni lesionados de la semana")
     p.add_argument("--sin-clima", action="store_true", help="sin ajuste de clima")
+    p.add_argument("--lineas", action="store_true",
+                   help=f"consulta líneas de mercado en The Odds API (gasta créditos; llave en {lineas_mercado.VARIABLE_LLAVE})")
+    p.add_argument("--lineas-partidos", default=None,
+                   help='limita los partidos de --lineas: "KC" (equipo) o "LA@KC" (visitante@local), separados por coma')
     a = p.parse_args(argv)
+    limitar = [t.strip().upper() for t in (a.lineas_partidos or "").split(",") if t.strip()] or None
     r = generar(a.salida, a.temporadas, forzar=a.forzar, semana=a.semana,
-                semana_nflverse=not a.sin_semana_nflverse, clima=not a.sin_clima)
+                semana_nflverse=not a.sin_semana_nflverse, clima=not a.sin_clima,
+                lineas=a.lineas, lineas_partidos=limitar)
     estado = "actualizado" if r["cambio"] else "sin cambios (no se reescribió)"
     print(f"{r['ruta']}: {estado}")
     print(f"Temporadas {r['temporadas']} · semana actual {r['semana_actual']} · "
@@ -800,10 +852,12 @@ def main(argv=None):
           f"titulares de {r['equipos_titulares']} equipos · {r['partidos']} partidos próximos")
     if r.get("semana_ajustes") is not None:
         print(f"Ajustes de la semana {r['semana_ajustes']}: {r['filas_ajustes']} filas (jugador × prop)")
-        for fuente, estado_f in r["fuentes"].items():
-            print(f"  {fuente}: {estado_f}")
-        for aviso in r["avisos"]:
-            print(f"  {aviso}")
+    if r.get("filas_lineas"):
+        print(f"Líneas de mercado: {r['filas_lineas']} props")
+    for fuente, estado_f in r.get("fuentes", {}).items():
+        print(f"  {fuente}: {estado_f}")
+    for aviso in r.get("avisos", []):
+        print(f"  {aviso}")
     return r
 
 

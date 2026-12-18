@@ -103,7 +103,9 @@ const ESTADS={
 };
 // Columnas de ajustes_semana que usa la página (las escribe automatizacion_props/actualizar_props.py)
 const COLS_AJ=['pid','team','prop','qb_semana','qb_cambio','jugador_fuera','clima_aplicado','factor_clima','clima_detalle'];
-let D=null,idx={},AJ={},sel={pid:null,n:5,temp:'rec',stat:null,linea:'',momio:'',lado:'mas'};
+// Columnas de lineas_mercado que usa la página (las escribe automatizacion_props/lineas_mercado.py)
+const COLS_LM=['pid','team','prop','linea','momio_mas','momio_menos','prob_mas_sin_vig','casas'];
+let D=null,idx={},AJ={},LM={},sel={pid:null,n:5,temp:'rec',stat:null,linea:'',momio:'',lado:'mas'};
 try{Object.assign(sel,JSON.parse(localStorage.getItem('props_sel')||'{}'))}catch(e){}
 const guardar=()=>{try{localStorage.setItem('props_sel',JSON.stringify({n:sel.n,partido:sel.partido}))}catch(e){}};
 
@@ -116,6 +118,10 @@ function cargar(json){
   AJ={};const A=D.ajustes_semana;
   if(A&&Array.isArray(A.cols)&&Array.isArray(A.filas)){const k=COLS_AJ.map(c=>A.cols.indexOf(c));
     if(k.every(i=>i>=0))for(const r of A.filas){const o={};COLS_AJ.forEach((c,i)=>o[c]=r[k[i]]);(AJ[o.pid]=AJ[o.pid]||{})[o.prop]=o}}
+  // Líneas de mercado (opcional): {pid: {prop: fila}}. Sin la llave, la página queda igual.
+  LM={};const M=D.lineas_mercado;
+  if(M&&Array.isArray(M.cols)&&Array.isArray(M.filas)){const k=COLS_LM.map(c=>M.cols.indexOf(c));
+    if(k.every(i=>i>=0))for(const r of M.filas){const o={};COLS_LM.forEach((c,i)=>o[c]=r[k[i]]);(LM[o.pid]=LM[o.pid]||{})[o.prop]=o}}
   $('#carga').classList.remove('show');
   $('#estado').textContent=`Datos de nflverse generados el ${String(D.generado||'').slice(0,10)} · temporada ${D.temporada_actual} · ${Object.keys(D.jugadores).length} jugadores`;
   const p=$('#partido');p.innerHTML='';
@@ -131,7 +137,7 @@ function pintarLista(){
     const ids=(D.titulares&&D.titulares[t])||[];
     return `<div class="eq"><h3>${esc(t)}${t===g.local?' <span class="muted">(local)</span>':''}</h3>${ids.map(id=>{const j=D.jugadores[id];if(!j)return'';return `<button class="jug" data-id="${esc(id)}" aria-pressed="${id===sel.pid}"><span>${esc(j.n)}</span><span class="pos">${esc(j.p)}</span></button>`}).join('')||'<p class="muted">Sin titulares en el archivo.</p>'}</div>`}).join('');
 }
-function elegir(id){sel.pid=id;const j=D.jugadores[id];sel.stat=(ESTADS[j.p]||ESTADS.WR)[0][0];sel.linea='';sel.momio='';sel.lado='mas';sel.temp='rec';pintarLista();pintar()}
+function elegir(id){sel.pid=id;const j=D.jugadores[id];sel.stat=(ESTADS[j.p]||ESTADS.WR)[0][0];sel.linea='';sel.momio='';sel.lado='mas';sel.temp='rec';prellenar();pintarLista();pintar()}
 function juegosSel(){
   const all=idx[sel.pid]||[];
   if(sel.temp!=='rec')return all.filter(x=>String(x.season)===sel.temp);
@@ -142,6 +148,19 @@ function ajusteSel(){
   const A=D&&D.ajustes_semana,r=AJ[sel.pid]&&AJ[sel.pid][sel.stat];if(!A||!r)return null;
   const g=(D.partidos||[])[+$('#partido').value];
   return g&&g.semana===A.semana&&(g.local===r.team||g.visitante===r.team)?r:null;
+}
+// La línea de mercado de la prop elegida, con la misma regla de semana y equipo que ajusteSel
+function mercadoSel(){
+  const M=D&&D.lineas_mercado,r=LM[sel.pid]&&LM[sel.pid][sel.stat];if(!M||!r)return null;
+  const g=(D.partidos||[])[+$('#partido').value];
+  return g&&g.semana===M.semana&&(g.local===r.team||g.visitante===r.team)?r:null;
+}
+const fmtMomio=m=>(m>0?'+':'')+m;
+// Llena Línea de la casa y Momio con el consenso del mercado (se pueden editar a mano después)
+function prellenar(){
+  const m=mercadoSel();if(!m)return;
+  if(m.linea!=null)sel.linea=String(m.linea);
+  const mo=sel.lado==='menos'?m.momio_menos:m.momio_mas;if(mo!=null)sel.momio=fmtMomio(mo);
 }
 function etiquetas(aj){
   if(!aj)return[];const t=[],cl=aj.clima_aplicado===true,det=String(aj.clima_detalle||'');
@@ -160,6 +179,10 @@ function pintar(){
   // Clima: con clima_aplicado, cada valor de esta prop se multiplica por factor_clima (proyección ajustada)
   const aj=ajusteSel(),f=aj&&aj.clima_aplicado===true&&+aj.factor_clima>0?+aj.factor_clima:1;
   const tags=etiquetas(aj),aju=v=>f===1?v:Math.round(v*f*10)/10;
+  const mk=mercadoSel();
+  if(mk)tags.push([`Mercado ${mk.linea??'—'} · ${mk.momio_mas!=null?fmtMomio(mk.momio_mas):'—'} · ${mk.casas} casa${mk.casas===1?'':'s'}`,
+    `Consenso de las casas (Más${mk.momio_menos!=null?'; Menos '+fmtMomio(mk.momio_menos):''})`+
+    (mk.prob_mas_sin_vig!=null?`; prob. sin vig del Más ${(mk.prob_mas_sin_vig*100).toFixed(0)}%`:'')]);
   const g=juegosSel();const vals=g.map(x=>aju(+x[sel.stat]||0));
   const n=vals.length,prom=n?vals.reduce((a,b)=>a+b,0)/n:0;
   const ln=parseFloat(String(sel.linea).replace(',','.'));const hay=!isNaN(ln);
@@ -237,9 +260,13 @@ document.addEventListener('click',e=>{
   const n=e.target.closest('[data-n]');if(n){sel.n=n.dataset.n==='todos'?'todos':+n.dataset.n;guardar();pintar()}
 });
 document.addEventListener('change',e=>{
-  if(e.target.id==='stat'){sel.stat=e.target.value;pintar()}
+  if(e.target.id==='stat'){sel.stat=e.target.value;prellenar();pintar()}
   if(e.target.id==='temp'){sel.temp=e.target.value;pintar()}
-  if(e.target.id==='lado'){sel.lado=e.target.value;pintar()}
+  if(e.target.id==='lado'){sel.lado=e.target.value;
+    // Si el momio sigue siendo el del mercado, cambia al del otro lado; si lo escribiste a mano, se respeta
+    const m=mercadoSel();if(m){const antes=sel.lado==='menos'?m.momio_mas:m.momio_menos,ahora=sel.lado==='menos'?m.momio_menos:m.momio_mas;
+      if(antes!=null&&ahora!=null&&sel.momio===fmtMomio(antes))sel.momio=fmtMomio(ahora)}
+    pintar()}
   if(e.target.id==='partido'){sel.partido=e.target.value;guardar();pintarLista();if(sel.pid&&D&&D.jugadores[sel.pid])pintar()}
   if(e.target.id==='archivo'&&e.target.files[0])leer(e.target.files[0]);
 });
