@@ -1,0 +1,75 @@
+name: Actualizar props
+
+on:
+  schedule:
+    - cron: "0 11 * * *"     # diario a las 11:00 UTC (5:00 en la CDMX)
+    - cron: "0 15 * * 0"     # domingo 15:00 UTC (9:00 CDMX): pronóstico, lesionados y LÍNEAS de mercado
+  workflow_dispatch:          # botón "Run workflow" en la pestaña Actions
+    inputs:
+      lineas:
+        description: "Consultar líneas de mercado (The Odds API, gasta créditos)"
+        type: boolean
+        default: true
+      lineas_partidos:
+        description: 'Limitar partidos, ej. "KC" o "LA@KC,BUF" (vacío = todos los pendientes)'
+        type: string
+        default: ""
+
+permissions:
+  contents: write             # para poder hacer commit del JSON
+
+concurrency:
+  group: actualizar-props     # nunca dos corridas al mismo tiempo
+  cancel-in-progress: false
+
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Bajar el repo
+        uses: actions/checkout@v5
+
+      - name: Instalar Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.15"
+          cache: pip
+
+      - name: Instalar paquetes
+        run: pip install -r requirements.txt
+
+      # Necesita estadios.csv y lineas_mercado.py en la raíz del repo (junto a actualizar_props.py).
+      # Si nflverse, Open-Meteo o The Odds API fallan, el script sigue sin ese ajuste y lo anota en fuentes.
+      # Líneas de mercado SOLO el domingo 15:00 UTC y en la corrida manual (si se deja marcado "lineas"):
+      # la corrida diaria no gasta créditos y conserva las líneas del domingo si son de la misma semana.
+      # La llave sale del secret ODDS_API_KEY (Settings → Secrets and variables → Actions); nunca se imprime.
+      - name: Generar props_jugadores.json
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          EVENTO: ${{ github.event_name }}
+          HORARIO: ${{ github.event.schedule }}
+          LINEAS_MANUAL: ${{ inputs.lineas }}
+          LINEAS_PARTIDOS: ${{ inputs.lineas_partidos }}
+        run: |
+          if [ "$HORARIO" = "0 15 * * 0" ] || { [ "$EVENTO" = "workflow_dispatch" ] && [ "$LINEAS_MANUAL" = "true" ]; }; then
+            if [ -n "$LINEAS_PARTIDOS" ]; then
+              python actualizar_props.py --lineas --lineas-partidos "$LINEAS_PARTIDOS"
+            else
+              python actualizar_props.py --lineas
+            fi
+          else
+            python actualizar_props.py
+          fi
+
+      - name: Commit solo si cambió
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898273+github-actions[bot]@users.noreply.github.com"
+          git add props_jugadores.json
+          if git diff --cached --quiet; then
+            echo "props_jugadores.json no cambió: no hay commit."
+          else
+            git commit -m "Actualizar props_jugadores.json ($(date -u +'%Y-%m-%d'))"
+            git push
+          fi
