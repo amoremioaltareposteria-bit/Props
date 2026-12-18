@@ -82,6 +82,8 @@ button{cursor:pointer}button:focus-visible,select:focus-visible,input:focus-visi
   .vacio{color:var(--soft);padding:40px 0;text-align:center}
   .ve{margin-top:12px;padding:12px 14px;border-radius:12px;border:1px solid var(--line)}.ve.pos{border-color:var(--ok);color:var(--ok)}.ve.neg{border-color:var(--no);color:var(--no)}.ve .muted{color:var(--soft)}
   .sel{display:flex;justify-content:space-between;align-items:center;gap:10px;border-bottom:1px solid var(--line);padding:8px 0}
+  .tags{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:-4px 0 12px}
+  .tag{font-size:13px;font-weight:600;color:var(--acc);border:1px solid var(--acc);border-radius:999px;padding:2px 10px;white-space:nowrap}
   </style>
   <section class="card" id="card">
     <div class="vacio">Elige un partido y un jugador para ver sus props.</div>
@@ -99,7 +101,9 @@ const ESTADS={
   WR:[['recyd','Yardas por recepción'],['rec','Recepciones'],['tgt','Envíos (targets)'],['rectd','TD por recepción']],
   TE:[['recyd','Yardas por recepción'],['rec','Recepciones'],['tgt','Envíos (targets)'],['rectd','TD por recepción']]
 };
-let D=null,idx={},sel={pid:null,n:5,temp:'rec',stat:null,linea:'',momio:'',lado:'mas'};
+// Columnas de ajustes_semana que usa la página (las escribe automatizacion_props/actualizar_props.py)
+const COLS_AJ=['pid','team','prop','qb_semana','qb_cambio','jugador_fuera','clima_aplicado','factor_clima','clima_detalle'];
+let D=null,idx={},AJ={},sel={pid:null,n:5,temp:'rec',stat:null,linea:'',momio:'',lado:'mas'};
 try{Object.assign(sel,JSON.parse(localStorage.getItem('props_sel')||'{}'))}catch(e){}
 const guardar=()=>{try{localStorage.setItem('props_sel',JSON.stringify({n:sel.n,partido:sel.partido}))}catch(e){}};
 
@@ -108,6 +112,10 @@ function cargar(json){
   const c=D.cols;const ci=k=>c.indexOf(k);
   for(const r of D.juegos){const o={};c.forEach((k,i)=>o[k]=r[i]);(idx[o.pid]=idx[o.pid]||[]).push(o)}
   for(const k in idx)idx[k].sort((a,b)=>a.season-b.season||a.week-b.week);
+  // Ajustes de la semana (opcional): {pid: {prop: fila}}. Sin la llave o con otras columnas, la página queda igual.
+  AJ={};const A=D.ajustes_semana;
+  if(A&&Array.isArray(A.cols)&&Array.isArray(A.filas)){const k=COLS_AJ.map(c=>A.cols.indexOf(c));
+    if(k.every(i=>i>=0))for(const r of A.filas){const o={};COLS_AJ.forEach((c,i)=>o[c]=r[k[i]]);(AJ[o.pid]=AJ[o.pid]||{})[o.prop]=o}}
   $('#carga').classList.remove('show');
   $('#estado').textContent=`Datos de nflverse generados el ${String(D.generado||'').slice(0,10)} · temporada ${D.temporada_actual} · ${Object.keys(D.jugadores).length} jugadores`;
   const p=$('#partido');p.innerHTML='';
@@ -129,13 +137,30 @@ function juegosSel(){
   if(sel.temp!=='rec')return all.filter(x=>String(x.season)===sel.temp);
   return sel.n==='todos'?all.filter(x=>x.season===D.temporada_actual):all.slice(-sel.n);
 }
+// La fila de ajustes de la prop elegida, solo si el partido elegido es de la semana de los ajustes y del equipo del jugador
+function ajusteSel(){
+  const A=D&&D.ajustes_semana,r=AJ[sel.pid]&&AJ[sel.pid][sel.stat];if(!A||!r)return null;
+  const g=(D.partidos||[])[+$('#partido').value];
+  return g&&g.semana===A.semana&&(g.local===r.team||g.visitante===r.team)?r:null;
+}
+function etiquetas(aj){
+  if(!aj)return[];const t=[],cl=aj.clima_aplicado===true,det=String(aj.clima_detalle||'');
+  if(cl&&/lluvia/i.test(det))t.push(['Lluvia',det]);
+  if(cl&&/viento/i.test(det))t.push(['Viento',det]);
+  if(aj.qb_cambio===true)t.push(['QB de la semana','QB1 de esta semana: '+(aj.qb_semana||'')]);
+  if(aj.jugador_fuera)t.push(['Jugador fuera','Fuera esta semana: '+aj.jugador_fuera]);
+  return t;
+}
 function dec(m){m=parseFloat(String(m).replace(',','.'));if(isNaN(m)||(m>-100&&m<100))return null;return m<0?1+100/Math.abs(m):1+m/100}
 function cumple(v,ln,lado){const ent=Number.isInteger(ln);return lado==='menos'?v<ln:(ent?v>=ln:v>ln)}
 function pintar(){
   const card=$('#card');if(!sel.pid||!D){return}
   const j=D.jugadores[sel.pid];const lista=ESTADS[j.p]||ESTADS.WR;
   const temps=[...new Set((idx[sel.pid]||[]).map(x=>x.season))].sort((a,b)=>b-a);
-  const g=juegosSel();const vals=g.map(x=>+x[sel.stat]||0);
+  // Clima: con clima_aplicado, cada valor de esta prop se multiplica por factor_clima (proyección ajustada)
+  const aj=ajusteSel(),f=aj&&aj.clima_aplicado===true&&+aj.factor_clima>0?+aj.factor_clima:1;
+  const tags=etiquetas(aj),aju=v=>f===1?v:Math.round(v*f*10)/10;
+  const g=juegosSel();const vals=g.map(x=>aju(+x[sel.stat]||0));
   const n=vals.length,prom=n?vals.reduce((a,b)=>a+b,0)/n:0;
   const ln=parseFloat(String(sel.linea).replace(',','.'));const hay=!isNaN(ln);
   const sobre=hay?vals.filter(v=>cumple(v,ln,sel.lado)).length:0;
@@ -151,6 +176,7 @@ function pintar(){
     <label>Momio<input id="momio" inputmode="numeric" placeholder="ej. +104" value="${esc(sel.momio)}" style="width:110px"></label>
     <label>Temporada<select id="temp"><option value="rec"${sel.temp==='rec'?' selected':''}>Juegos recientes</option>${temps.map(t=>`<option value="${t}"${String(t)===sel.temp?' selected':''}>Temporada ${t} completa</option>`).join('')}</select></label>
   </div>
+  ${tags.length?`<div class="tags">${tags.map(t=>`<span class="tag" title="${esc(t[1])}">${esc(t[0])}</span>`).join('')}${f!==1?`<span class="muted">valores × ${f} por el clima (pronóstico)</span>`:''}</div>`:''}
   ${sel.temp==='rec'?`<div class="seg" role="group" aria-label="Juegos">${[3,5,10,'todos'].map(k=>`<button data-n="${k}" aria-pressed="${sel.n==k}">${k==='todos'?'Toda la temporada':'Últimos '+k}</button>`).join('')}</div>`:''}
   <div class="res" style="margin-top:18px">
     <div>
@@ -167,9 +193,9 @@ function pintar(){
     </div>
     <div class="fig" id="fig"><svg id="svg" role="img" aria-label="${esc(nom)} por juego"></svg></div>
   </div>
-  <p class="muted" style="margin-top:10px">${n<8?'Muestra chica: con menos de 8 juegos, un buen o mal partido mueve mucho el resultado. ':''}La probabilidad es la historia del jugador suavizada (aciertos + 1 entre juegos + 2), no el modelo: no sabe del rival, el clima ni las lesiones. Úsala para pensar, no como veredicto.</p>
+  <p class="muted" style="margin-top:10px">${n<8?'Muestra chica: con menos de 8 juegos, un buen o mal partido mueve mucho el resultado. ':''}La probabilidad es la historia del jugador suavizada (aciertos + 1 entre juegos + 2), no el modelo: no sabe del rival${f!==1?' ni de las lesiones; el clima entra solo con el factor del pronóstico':', el clima ni las lesiones'}. Úsala para pensar, no como veredicto.</p>
   <div class="scroll"><table><thead><tr><th>Temp.</th><th>Sem.</th><th>Equipo</th><th>Rival</th><th>${esc(nom)}</th>${hay?'<th>¿Cumple?</th>':''}</tr></thead>
-  <tbody>${g.slice().reverse().map(x=>{const v=+x[sel.stat]||0,ok=hay&&cumple(v,ln,sel.lado);return `<tr><td>${x.season}</td><td>${x.week}</td><td>${esc(x.team)}</td><td>${esc(x.opp)}</td><td><b>${v}</b></td>${hay?`<td style="color:${ok?'var(--ok)':'var(--no)'}">${ok?'Sí':'No'}</td>`:''}</tr>`}).join('')||'<tr><td colspan="6" class="muted">Sin juegos con estos filtros.</td></tr>'}</tbody></table></div>`;
+  <tbody>${g.slice().reverse().map(x=>{const r=+x[sel.stat]||0,v=aju(r),ok=hay&&cumple(v,ln,sel.lado);return `<tr><td>${x.season}</td><td>${x.week}</td><td>${esc(x.team)}</td><td>${esc(x.opp)}</td><td><b>${v}</b>${f!==1?` <span class="muted">(${r})</span>`:''}</td>${hay?`<td style="color:${ok?'var(--ok)':'var(--no)'}">${ok?'Sí':'No'}</td>`:''}</tr>`}).join('')||'<tr><td colspan="6" class="muted">Sin juegos con estos filtros.</td></tr>'}</tbody></table></div>`;
   card._ult={jug:j.n,stat:nom,lado:txtLado,ln,momio:sel.momio,d,p:pS};
   dibujar(g,vals,hay?ln:null);
 }
@@ -214,7 +240,7 @@ document.addEventListener('change',e=>{
   if(e.target.id==='stat'){sel.stat=e.target.value;pintar()}
   if(e.target.id==='temp'){sel.temp=e.target.value;pintar()}
   if(e.target.id==='lado'){sel.lado=e.target.value;pintar()}
-  if(e.target.id==='partido'){sel.partido=e.target.value;guardar();pintarLista()}
+  if(e.target.id==='partido'){sel.partido=e.target.value;guardar();pintarLista();if(sel.pid&&D&&D.jugadores[sel.pid])pintar()}
   if(e.target.id==='archivo'&&e.target.files[0])leer(e.target.files[0]);
 });
 document.addEventListener('input',e=>{
