@@ -84,6 +84,7 @@ button{cursor:pointer}button:focus-visible,select:focus-visible,input:focus-visi
   .sel{display:flex;justify-content:space-between;align-items:center;gap:10px;border-bottom:1px solid var(--line);padding:8px 0}
   .tags{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:-4px 0 12px}
   .tag{font-size:13px;font-weight:600;color:var(--acc);border:1px solid var(--acc);border-radius:999px;padding:2px 10px;white-space:nowrap}
+  .det{margin:-4px 0 12px;padding-left:18px;overflow-wrap:anywhere}.det li{margin:2px 0}
   </style>
   <section class="card" id="card">
     <div class="vacio">Elige un partido y un jugador para ver sus props.</div>
@@ -102,11 +103,14 @@ const ESTADS={
   TE:[['recyd','Yardas por recepción'],['rec','Recepciones'],['tgt','Envíos (targets)'],['rectd','TD por recepción']]
 };
 // Columnas de ajustes_semana que usa la página (las escribe automatizacion_props/actualizar_props.py)
-const COLS_AJ=['pid','team','prop','qb_semana','qb_cambio','jugador_fuera','clima_aplicado','factor_clima','clima_detalle'];
+// (18 dic) jugador_fuera = solo ESE jugador; companero_fuera = titulares del equipo fuera. Un JSON viejo
+// (sin companero_fuera, con jugador_fuera del equipo completo) se ignora: mejor sin etiquetas que etiquetas falsas.
+const COLS_AJ=['pid','team','prop','qb_semana','qb_cambio','jugador_fuera','companero_fuera','clima_aplicado','factor_clima','clima_detalle'];
 // Columnas de lineas_mercado que usa la página (las escribe automatizacion_props/lineas_mercado.py)
 const COLS_LM=['pid','team','prop','linea','momio_mas','momio_menos','prob_mas_sin_vig','casas'];
-let D=null,idx={},AJ={},LM={},sel={pid:null,n:5,temp:'rec',stat:null,linea:'',momio:'',lado:'mas'};
-try{Object.assign(sel,JSON.parse(localStorage.getItem('props_sel')||'{}'))}catch(e){}
+// clave = jugador|estadística a la que pertenecen Línea y Momio; manual = los escribió Armando a mano
+let D=null,idx={},AJ={},LM={},sel={pid:null,n:5,temp:'rec',stat:null,linea:'',momio:'',lado:'mas',clave:'',manual:false};
+try{const g=JSON.parse(localStorage.getItem('props_sel')||'{}');if(g.n!=null)sel.n=g.n;if(g.partido!=null)sel.partido=g.partido}catch(e){}
 const guardar=()=>{try{localStorage.setItem('props_sel',JSON.stringify({n:sel.n,partido:sel.partido}))}catch(e){}};
 
 function cargar(json){
@@ -125,7 +129,7 @@ function cargar(json){
   $('#carga').classList.remove('show');
   $('#estado').textContent=`Datos de nflverse generados el ${String(D.generado||'').slice(0,10)} · temporada ${D.temporada_actual} · ${Object.keys(D.jugadores).length} jugadores`;
   const p=$('#partido');p.innerHTML='';
-  (D.partidos||[]).forEach((g,i)=>{const o=document.createElement('option');o.value=i;const f=String(g.fecha||'');o.textContent=`Semana ${g.semana} · ${g.visitante} @ ${g.local}${f?' · '+f.slice(0,10)+(f.length>15?' '+f.slice(11,16):''):''}`;p.append(o)});
+  (D.partidos||[]).forEach((g,i)=>{const o=document.createElement('option');o.value=i;const f=String(g.fecha||'');o.textContent=`Semana ${g.semana} · ${g.visitante} @ ${g.local}${f?' · '+f.slice(0,10)+(f.length>15?' '+f.slice(11,16):''):''}${jugado(g)?' · ya jugado':''}`;p.append(o)});
   if(!p.options.length){const o=document.createElement('option');o.textContent='Sin partidos en el archivo: usa el buscador';p.append(o)}
   if(sel.partido!=null&&p.options[sel.partido])p.value=sel.partido;
   pintarLista();
@@ -137,7 +141,11 @@ function pintarLista(){
     const ids=(D.titulares&&D.titulares[t])||[];
     return `<div class="eq"><h3>${esc(t)}${t===g.local?' <span class="muted">(local)</span>':''}</h3>${ids.map(id=>{const j=D.jugadores[id];if(!j)return'';return `<button class="jug" data-id="${esc(id)}" aria-pressed="${id===sel.pid}"><span>${esc(j.n)}</span><span class="pos">${esc(j.p)}</span></button>`}).join('')||'<p class="muted">Sin titulares en el archivo.</p>'}</div>`}).join('');
 }
-function elegir(id){sel.pid=id;const j=D.jugadores[id];sel.stat=(ESTADS[j.p]||ESTADS.WR)[0][0];sel.linea='';sel.momio='';sel.lado='mas';sel.temp='rec';prellenar();pintarLista();pintar()}
+// Un partido ya se jugó si el archivo ya trae estadísticas de esa semana de alguno de los dos equipos
+function jugado(g){return !!(D&&D.juegos&&D.cols)&&(()=>{const c=D.cols,s=c.indexOf('season'),w=c.indexOf('week'),t=c.indexOf('team');
+  return D.juegos.some(r=>r[s]===D.temporada_actual&&r[w]===g.semana&&(r[t]===g.local||r[t]===g.visitante))})()}
+function elegir(id){if(id===sel.pid&&sel.stat){pintarLista();pintar();return}   // mismo jugador: no se toca nada
+  sel.pid=id;const j=D.jugadores[id];sel.stat=(ESTADS[j.p]||ESTADS.WR)[0][0];sel.lado='mas';sel.temp='rec';nuevaProp();pintarLista();pintar()}
 function juegosSel(){
   const all=idx[sel.pid]||[];
   if(sel.temp!=='rec')return all.filter(x=>String(x.season)===sel.temp);
@@ -162,12 +170,22 @@ function prellenar(){
   if(m.linea!=null)sel.linea=String(m.linea);
   const mo=sel.lado==='menos'?m.momio_menos:m.momio_mas;if(mo!=null)sel.momio=fmtMomio(mo);
 }
+// Bug de la línea pegada (18 dic): Línea y Momio son de UNA prop (jugador + estadística). Al cambiar de prop
+// (o de partido) se vacían y se prellenan con el mercado de la prop nueva, si hay. Lo escrito a mano se respeta
+// solo mientras sigan el mismo jugador y la misma estadística.
+function nuevaProp(){
+  const k=sel.pid+'|'+sel.stat;
+  if(k===sel.clave&&sel.manual)return;
+  sel.clave=k;sel.manual=false;sel.linea='';sel.momio='';prellenar();
+}
+// [etiqueta visible, detalle]. El detalle se ve debajo de las etiquetas (en celular no hay "pasar el mouse").
 function etiquetas(aj){
   if(!aj)return[];const t=[],cl=aj.clima_aplicado===true,det=String(aj.clima_detalle||'');
   if(cl&&/lluvia/i.test(det))t.push(['Lluvia',det]);
   if(cl&&/viento/i.test(det))t.push(['Viento',det]);
   if(aj.qb_cambio===true)t.push(['QB de la semana','QB1 de esta semana: '+(aj.qb_semana||'')]);
-  if(aj.jugador_fuera)t.push(['Jugador fuera','Fuera esta semana: '+aj.jugador_fuera]);
+  if(aj.jugador_fuera)t.push(['Jugador fuera','En el reporte oficial vigente: '+aj.jugador_fuera]);
+  if(aj.companero_fuera)t.push(['Compañero fuera','Titulares de su equipo fuera esta semana: '+aj.companero_fuera]);
   return t;
 }
 function dec(m){m=parseFloat(String(m).replace(',','.'));if(isNaN(m)||(m>-100&&m<100))return null;return m<0?1+100/Math.abs(m):1+m/100}
@@ -180,12 +198,15 @@ function pintar(){
   const aj=ajusteSel(),f=aj&&aj.clima_aplicado===true&&+aj.factor_clima>0?+aj.factor_clima:1;
   const tags=etiquetas(aj),aju=v=>f===1?v:Math.round(v*f*10)/10;
   const mk=mercadoSel();
-  if(mk)tags.push([`Mercado ${mk.linea??'—'} · ${mk.momio_mas!=null?fmtMomio(mk.momio_mas):'—'} · ${mk.casas} casa${mk.casas===1?'':'s'}`,
-    `Consenso de las casas (Más${mk.momio_menos!=null?'; Menos '+fmtMomio(mk.momio_menos):''})`+
-    (mk.prob_mas_sin_vig!=null?`; prob. sin vig del Más ${(mk.prob_mas_sin_vig*100).toFixed(0)}%`:'')]);
+  const ln=parseFloat(String(sel.linea).replace(',','.'));const hay=!isNaN(ln);
+  // Prob. sin vig del mercado para el LADO elegido, solo si la línea escrita es la del mercado (otra línea, otra prob.)
+  const pM=mk&&mk.prob_mas_sin_vig!=null&&hay&&+mk.linea===ln?(sel.lado==='menos'?1-mk.prob_mas_sin_vig:mk.prob_mas_sin_vig):null;
+  if(mk)tags.push([`Mercado ${mk.linea??'—'}`,
+    `Consenso de ${mk.casas} casa${mk.casas===1?'':'s'}: línea ${mk.linea??'—'}, Más ${mk.momio_mas!=null?fmtMomio(mk.momio_mas):'—'}, Menos ${mk.momio_menos!=null?fmtMomio(mk.momio_menos):'—'}`+
+    (mk.prob_mas_sin_vig!=null?`; prob. sin vig: Más ${(mk.prob_mas_sin_vig*100).toFixed(0)}%, Menos ${((1-mk.prob_mas_sin_vig)*100).toFixed(0)}%`:'')]);
+  const gp=(D.partidos||[])[+$('#partido').value],yaJugado=gp&&jugado(gp);
   const g=juegosSel();const vals=g.map(x=>aju(+x[sel.stat]||0));
   const n=vals.length,prom=n?vals.reduce((a,b)=>a+b,0)/n:0;
-  const ln=parseFloat(String(sel.linea).replace(',','.'));const hay=!isNaN(ln);
   const sobre=hay?vals.filter(v=>cumple(v,ln,sel.lado)).length:0;
   const nom=lista.find(e=>e[0]===sel.stat)[1];
   const d=dec(sel.momio),pS=n?(sobre+1)/(n+2):0,pC=d?1/d:null,ve=d&&hay&&n?(pS*d-1)*100:null;
@@ -199,13 +220,15 @@ function pintar(){
     <label>Momio<input id="momio" inputmode="numeric" placeholder="ej. +104" value="${esc(sel.momio)}" style="width:110px"></label>
     <label>Temporada<select id="temp"><option value="rec"${sel.temp==='rec'?' selected':''}>Juegos recientes</option>${temps.map(t=>`<option value="${t}"${String(t)===sel.temp?' selected':''}>Temporada ${t} completa</option>`).join('')}</select></label>
   </div>
-  ${tags.length?`<div class="tags">${tags.map(t=>`<span class="tag" title="${esc(t[1])}">${esc(t[0])}</span>`).join('')}${f!==1?`<span class="muted">valores × ${f} por el clima (pronóstico)</span>`:''}</div>`:''}
+  ${tags.length?`<div class="tags">${tags.map(t=>`<span class="tag" title="${esc(t[1])}">${esc(t[0])}</span>`).join('')}${f!==1?`<span class="muted">valores × ${f} por el clima (pronóstico)</span>`:''}</div>
+  <ul class="det muted">${tags.map(t=>`<li><b>${esc(t[0])}:</b> ${esc(t[1])}</li>`).join('')}</ul>`:''}
+  ${yaJugado?`<p class="muted">Este partido ya se jugó: su resultado ya está entre los juegos de abajo.</p>`:''}
   ${sel.temp==='rec'?`<div class="seg" role="group" aria-label="Juegos">${[3,5,10,'todos'].map(k=>`<button data-n="${k}" aria-pressed="${sel.n==k}">${k==='todos'?'Toda la temporada':'Últimos '+k}</button>`).join('')}</div>`:''}
   <div class="res" style="margin-top:18px">
     <div>
       ${hay?`<div class="big">${sobre} de ${n}</div><div>juegos con ${txtLado} ${ln} en ${nom.toLowerCase()}</div>`
           :`<div class="big">${prom.toFixed(1)}</div><div>promedio de ${nom.toLowerCase()}</div><div class="muted" style="margin-top:6px">Escribe la línea y el momio de la casa para ver si conviene.</div>`}
-      ${ve!=null?`<div class="ve ${ve>0?'pos':'neg'}"><b>VE ${ve>0?'+':''}${ve.toFixed(1)} por cada $100</b><br><span class="muted">Nuestra prob. ${(pS*100).toFixed(0)}% contra la casa ${(pC*100).toFixed(0)}%</span></div>
+      ${ve!=null?`<div class="ve ${ve>0?'pos':'neg'}"><b>VE ${ve>0?'+':''}${ve.toFixed(1)} por cada $100</b><br><span class="muted">Nuestra prob. ${(pS*100).toFixed(0)}% contra la casa ${(pC*100).toFixed(0)}%${pM!=null?` · mercado sin vig ${(pM*100).toFixed(0)}%`:''}</span></div>
         <button id="agregar" style="margin-top:10px;width:100%">Agregar a mi combinación</button>`:''}
       <div class="stats" style="margin-top:14px">
         <div><span>Promedio</span><b>${prom.toFixed(1)}</b></div>
@@ -260,18 +283,21 @@ document.addEventListener('click',e=>{
   const n=e.target.closest('[data-n]');if(n){sel.n=n.dataset.n==='todos'?'todos':+n.dataset.n;guardar();pintar()}
 });
 document.addEventListener('change',e=>{
-  if(e.target.id==='stat'){sel.stat=e.target.value;prellenar();pintar()}
+  if(e.target.id==='stat'){sel.stat=e.target.value;nuevaProp();pintar()}
   if(e.target.id==='temp'){sel.temp=e.target.value;pintar()}
   if(e.target.id==='lado'){sel.lado=e.target.value;
-    // Si el momio sigue siendo el del mercado, cambia al del otro lado; si lo escribiste a mano, se respeta
+    // Si el momio sigue siendo el del mercado, cambia al del otro lado (o se vacía si ese lado no tiene momio,
+    // ej. anytime TD solo trae el Sí); si lo escribiste a mano, se respeta
     const m=mercadoSel();if(m){const antes=sel.lado==='menos'?m.momio_mas:m.momio_menos,ahora=sel.lado==='menos'?m.momio_menos:m.momio_mas;
-      if(antes!=null&&ahora!=null&&sel.momio===fmtMomio(antes))sel.momio=fmtMomio(ahora)}
+      if(antes!=null&&sel.momio===fmtMomio(antes))sel.momio=ahora!=null?fmtMomio(ahora):''}
     pintar()}
-  if(e.target.id==='partido'){sel.partido=e.target.value;guardar();pintarLista();if(sel.pid&&D&&D.jugadores[sel.pid])pintar()}
+  if(e.target.id==='partido'){sel.partido=e.target.value;guardar();pintarLista();
+    // otro partido puede ser de otra semana (otro mercado): mismas reglas que al cambiar de prop
+    if(sel.pid&&D&&D.jugadores[sel.pid]){if(!sel.manual){sel.clave=''};nuevaProp();pintar()}}
   if(e.target.id==='archivo'&&e.target.files[0])leer(e.target.files[0]);
 });
 document.addEventListener('input',e=>{
-  if(e.target.id==='linea'||e.target.id==='momio'){const id=e.target.id;sel[id]=e.target.value;const pos=e.target.selectionStart;pintar();const i=$('#'+id);i.focus();try{i.setSelectionRange(pos,pos)}catch(x){}}
+  if(e.target.id==='linea'||e.target.id==='momio'){const id=e.target.id;sel[id]=e.target.value;sel.manual=true;sel.clave=sel.pid+'|'+sel.stat;const pos=e.target.selectionStart;pintar();const i=$('#'+id);i.focus();try{i.setSelectionRange(pos,pos)}catch(x){}}
   if(e.target.id==='buscar'&&D){const q=e.target.value.trim().toLowerCase();if(q.length<3){pintarLista();return}
     const hits=Object.entries(D.jugadores).filter(([,j])=>j.n.toLowerCase().includes(q)).slice(0,20);
     $('#lista').innerHTML=`<div class="eq"><h3>Resultados</h3>${hits.map(([id,j])=>`<button class="jug" data-id="${esc(id)}" aria-pressed="${id===sel.pid}"><span>${esc(j.n)}</span><span class="pos">${esc(j.p)} · ${esc(j.t)}</span></button>`).join('')||'<p class="muted">Nadie con ese nombre.</p>'}</div>`}

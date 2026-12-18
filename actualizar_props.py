@@ -145,8 +145,13 @@ CANDIDATOS_DEPTH = {
     "formacion": ("formation",),
 }
 OBLIGATORIAS_DEPTH = ("equipo", "nombre", "posicion", "rango")
-# Solo del robot: fecha de la última modificación del reporte de lesionados (para el aviso de reporte viejo)
+# Solo del robot: fecha de la última modificación del reporte de lesionados (aviso de reporte viejo y vigencia)
 CANDIDATOS_FECHA_REPORTE = ("date_modified", "last_modified")
+# Solo del robot (18 dic, regla de vigencia de bajas_reporte): un registro del reporte de la semana con fecha
+# de más de estos días ANTES del partido no está vigente (el reporte de una semana sale de miércoles a
+# sábado; 7 días = cabe un partido de lunes con reporte del miércoles anterior, no uno de otra semana).
+# Si esta regla pasa al proyecto, el valor va a config.py.
+DIAS_VIGENCIA_REPORTE = 7
 
 # ---- COPIA de analisis/clima_pronostico.py (constantes de formato) ----
 URL_OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
@@ -168,9 +173,11 @@ PROPS_POR_POSICION = {"QB": ("att", "cmp", "pyd", "ptd", "int", "car", "ryd"),
 LLAVE_LINEAS = "lineas_mercado"          # líneas de The Odds API (lineas_mercado.py), solo con --lineas
 LLAVE_AJUSTES = "ajustes_semana"
 # 18 dic: clima_aplicado y qb_cambio son verdadero/falso (los lee index.html); los textos van en
-# clima_detalle y nota. qb_semana / jugador_fuera quedan vacíos ("") cuando no aplica.
+# clima_detalle y nota. qb_semana / jugador_fuera / companero_fuera quedan vacíos ("") cuando no aplica.
+# jugador_fuera = ESE jugador en el reporte vigente ("Nombre · Out · reporte AAAA-MM-DD");
+# companero_fuera = titulares del equipo (regla de siempre) que están fuera, sin contarlo a él.
 COLUMNAS_AJUSTES = ["pid", "jugador", "posicion", "team", "opp", "semana", "prop",
-                    "qb_semana", "qb_cambio", "jugador_fuera",
+                    "qb_semana", "qb_cambio", "jugador_fuera", "companero_fuera",
                     "clima_aplicado", "factor_clima", "clima_detalle", "nota"]
 
 
@@ -336,19 +343,65 @@ def qb_semana(depth: pl.DataFrame | None, equipo: str, semana, fecha_partido=Non
     return {"nombre": r[m["nombre"]], "pid": r[m["pid"]] if "pid" in m else None, "rango": r["_rango"]}
 
 
+def bajas_reporte(lesiones: pl.DataFrame | None, equipo: str, semana, fecha_partido=None,
+                  dias_vigencia: int = DIAS_VIGENCIA_REPORTE) -> tuple[list[dict] | None, list[str]]:
+    """Solo del robot (18 dic). Como bajas_semana, pero con la FECHA del reporte de cada baja y dos reglas
+    de vigencia (sin columna de fecha no cambian nada: da lo mismo que bajas_semana):
+      1) si un jugador tiene varios registros en la semana, manda el MÁS RECIENTE: si lo pasaron de Out a
+         Questionable, ya no es baja;
+      2) un registro con fecha de más de `dias_vigencia` días antes del partido no está vigente (un registro
+         viejo que se quedó pegado, como el de Darnold del 13 nov por costillas).
+    Regresa (bajas, descartados): bajas = [{nombre, pid, estatus, fecha}] o None si nflverse no trae esa
+    semana; descartados = textos de las bajas que no se cuentan por viejas (van a los avisos)."""
+    if lesiones is None or lesiones.height == 0 or semana is None:
+        return None, []
+    m = _mapa(lesiones, CANDIDATOS_LESIONES, OBLIGATORIAS_LESIONES, "los lesionados")
+    col_f = next((c for c in CANDIDATOS_FECHA_REPORTE if c in lesiones.columns), None)
+    df = lesiones
+    if "tipo" in m:
+        df = df.filter(pl.col(m["tipo"]) == TIPO_PARTIDO)
+    df = df.filter(pl.col(m["semana"]).cast(pl.Int64, strict=False) == int(semana))
+    if df.height == 0:
+        return None, []
+    orden = pl.col(col_f).cast(pl.Utf8) if col_f else pl.lit(None, dtype=pl.Utf8)
+    nombre = pl.col(m["nombre"]).cast(pl.Utf8)
+    llave = pl.coalesce([pl.col(m["pid"]).cast(pl.Utf8), nombre]) if "pid" in m else nombre
+    df = (df.filter(pl.col(m["equipo"]) == equipo)
+            .with_columns(orden.alias("_orden"), orden.str.slice(0, 10).alias("_fecha"), llave.alias("_llave"))
+            .sort("_orden", nulls_last=False, maintain_order=True)          # sin fecha primero, la más nueva al final
+            .unique("_llave", keep="last", maintain_order=True)             # regla 1: el registro más reciente
+            .filter(pl.col(m["estatus"]).is_in(sorted(ESTATUS_BAJA))))
+    dia = str(fecha_partido or "")[:10]
+    try:
+        limite = (date.fromisoformat(dia) - timedelta(days=dias_vigencia)).isoformat()
+    except ValueError:
+        limite = None                                                       # sin fecha del partido: sin regla 2
+    bajas, descartados = [], []
+    for r in df.to_dicts():
+        j = {"nombre": r[m["nombre"]], "pid": r[m["pid"]] if "pid" in m else None,
+             "estatus": r[m["estatus"]], "fecha": r["_fecha"]}
+        if limite and j["fecha"] and j["fecha"] < limite:                   # regla 2: registro viejo
+            descartados.append(f"{j['nombre']} ({equipo}, {j['estatus']}, reporte del {j['fecha']})")
+        else:
+            bajas.append(j)
+    return bajas, descartados
+
+
 def semana_para_props(depth, lesiones, partidos: list[dict], semana,
-                      dias_max: int = DIAS_MAX_DEPTH) -> tuple[dict, list]:
+                      dias_max: int = DIAS_MAX_DEPTH, dias_vigencia: int = DIAS_VIGENCIA_REPORTE) -> tuple[dict, list]:
     """{EQUIPO: {"qb", "hay_reporte", "fuera_pids", "fuera_nombres"}} de los equipos de `semana` y avisos.
-    Igual que semana_nflverse.semana_para_props; el robot agrega "fuera_lista" (para la columna
-    jugador_fuera) y pasa las bajas por estatus_vigentes (regla de vigencia de ajustes.py)."""
-    out, sin_depth, sin_reporte = {}, [], []
+    Igual que semana_nflverse.semana_para_props, con tres cosas del robot: las bajas salen de bajas_reporte
+    (registro más reciente y vigencia por fecha), pasan por estatus_vigentes (regla de ajustes.py) y se
+    agrega "fuera_detalle" = [{nombre, pid, estatus, fecha}] para las columnas jugador_fuera / companero_fuera."""
+    out, sin_depth, sin_reporte, descartados = {}, [], [], []
     for p in partidos:
         if p.get("semana") != semana:
             continue
         fecha = str(p.get("fecha") or "")[:10] or None
         for eq in (p["local"], p["visitante"]):
             qb1 = qb_semana(depth, eq, semana, fecha, dias_max)
-            fuera = bajas_semana(lesiones, eq, semana)
+            fuera, viejos = bajas_reporte(lesiones, eq, semana, fecha, dias_vigencia)
+            descartados += viejos
             if qb1 is None:
                 sin_depth.append(eq)
             if fuera is None:
@@ -358,8 +411,11 @@ def semana_para_props(depth, lesiones, partidos: list[dict], semana,
             out[eq] = {"qb": qb1, "hay_reporte": fuera is not None,
                        "fuera_pids": {j["pid"] for j in fuera or [] if j.get("pid")},
                        "fuera_nombres": {normalizar_nombre(j["nombre"]) for j in fuera or []},
-                       "fuera_lista": [f"{j['nombre']} ({j['estatus']})" for j in fuera or []]}
+                       "fuera_detalle": list(fuera or [])}
     avisos = []
+    if descartados:
+        avisos.append(f"AVISO: no se cuentan como baja (su registro es de más de {dias_vigencia} días antes del "
+                      f"partido): {', '.join(descartados)}.")
     if sin_depth:
         avisos.append(f"AVISO: nflverse no trae depth chart de la semana {semana} de {', '.join(sorted(sin_depth))}: "
                       "su QB titular sale de la regla de siempre (el del último partido).")
@@ -644,15 +700,35 @@ def armar_json(stats: pl.DataFrame, cal: pl.DataFrame, temporada_actual: int, ah
 # Ajustes de la semana por prop (llave "ajustes_semana")
 # ===========================================================================
 
+def _texto_baja(j: dict) -> str:
+    """'Rashee Rice · Out · reporte 2026-12-02' (columna jugador_fuera)."""
+    return f"{j['nombre']} · {j['estatus']} · reporte {j.get('fecha') or 'sin fecha'}"
+
+
+def _pid_de_baja(j: dict, equipo: str, jugadores: dict) -> str | None:
+    """player_id de una baja del reporte: su gsis_id si está en el archivo; si no, por nombre entre los
+    jugadores de ESE equipo (uno solo; ambiguo → None)."""
+    if j.get("pid") and j["pid"] in jugadores:
+        return j["pid"]
+    n = normalizar_nombre(j["nombre"])
+    hay = [pid for pid, x in jugadores.items() if x.get("t") == equipo and normalizar_nombre(x.get("n")) == n]
+    return hay[0] if len(hay) == 1 else None
+
+
 def filas_ajustes(datos: dict, cal: pl.DataFrame, semana, semana_nfl: dict | None, clima: dict | None,
                   titulares_regla: dict | None = None) -> list[list]:
-    """Una fila por titular y prop de los equipos que juegan en `semana` (COLUMNAS_AJUSTES).
-    titulares_regla: titulares SIN los datos de la semana; si el QB cambió contra esa regla, qb_cambio = True."""
+    """Una fila por titular y prop de los equipos que juegan en `semana` (COLUMNAS_AJUSTES), más las filas de
+    los jugadores del equipo que el reporte vigente marca fuera (para que la calculadora diga que ESE jugador
+    está fuera aunque ya no sea titular; se llega a ellos con el buscador).
+    titulares_regla: titulares SIN los datos de la semana; si el QB cambió contra esa regla, qb_cambio = True,
+    y sus bajas son las que salen como companero_fuera (un titular fuera mueve las props de los demás)."""
     partidos = cal.filter((pl.col("game_type") == TIPO_PARTIDO) & (pl.col("week") == semana)).to_dicts()
+    jugadores = datos["jugadores"]
     filas = []
     for p in sorted(partidos, key=lambda g: (str(g.get("gameday") or ""), str(g.get("gametime") or ""), g["home_team"])):
         for eq, opp in ((p["away_team"], p["home_team"]), (p["home_team"], p["away_team"])):
-            notas, qb_txt, fuera_txt, qb_cambio = [], "", "", False
+            notas, qb_txt, qb_cambio, bajas = [], "", False, {}
+            regla = (titulares_regla or {}).get(eq, [])
             if semana_nfl is None:
                 notas.append("QB y lesionados de la semana apagados")
             else:
@@ -662,25 +738,38 @@ def filas_ajustes(datos: dict, cal: pl.DataFrame, semana, semana_nfl: dict | Non
                 else:
                     notas.append("sin depth chart de la semana: QB por la regla de siempre")
                 if s and s.get("hay_reporte"):
-                    fuera_txt = ", ".join(s["fuera_lista"])
+                    # {pid: baja} de las bajas vigentes que están en el archivo (las demás no tienen props)
+                    for b in s.get("fuera_detalle", []):
+                        pid_b = _pid_de_baja(b, eq, jugadores)
+                        if pid_b:
+                            bajas[pid_b] = b
                 else:
                     notas.append("sin reporte de lesionados de la semana: no se filtran bajas")
-                final, regla = datos["titulares"].get(eq, []), (titulares_regla or {}).get(eq, [])
+                final = datos["titulares"].get(eq, [])
                 qb_cambio = bool(final and regla and final[0] != regla[0])
+            # Compañeros que importan: los titulares de la regla de siempre que están fuera
+            importan = [pid_b for pid_b in bajas if pid_b in regla] if titulares_regla is not None else list(bajas)
             if clima is None:
                 factores, aplicado, desc = None, False, "clima apagado"
             else:
                 factores, aplicado, desc = clima.get(eq, (None, False, "sin datos de clima"))
-            for pid in datos["titulares"].get(eq, []):
-                j = datos["jugadores"].get(pid, {})
+            pids = list(datos["titulares"].get(eq, []))
+            pids += [pid_b for pid_b in bajas if pid_b not in pids]
+            for pid in pids:
+                j = jugadores.get(pid, {})
+                fuera_txt = _texto_baja(bajas[pid]) if pid in bajas else ""
+                companero_txt = ", ".join(f"{bajas[c]['nombre']} ({bajas[c]['estatus']})" for c in importan if c != pid)
                 for prop in PROPS_POR_POSICION.get(j.get("p"), ()):
                     clave = FACTOR_DE_PROP.get(prop)
                     factor = round(factores[clave], 4) if factores and clave else 1.0
                     # clima_aplicado solo en las props que sí cambian (factor ≠ 1)
                     con_clima = bool(aplicado and factor != 1.0)
                     detalle = desc if (con_clima or not aplicado) else "no afecta a esta prop"
+                    if con_clima and clave != "puntos":
+                        # el viento solo mueve los puntos (TD): en las demás props no se menciona (etiqueta Viento)
+                        detalle = re.sub(r" \+ viento \S+ mph", "", detalle)
                     filas.append([pid, j.get("n"), j.get("p"), eq, opp, semana, prop, qb_txt, qb_cambio,
-                                  fuera_txt, con_clima, factor, detalle, "; ".join(notas)])
+                                  fuera_txt, companero_txt, con_clima, factor, detalle, "; ".join(notas)])
     return filas
 
 
