@@ -68,6 +68,7 @@ TEMPORADAS = 3                          # = config.TEMPORADAS_PROPS: la actual y
 SALIDA = "props_jugadores.json"         # junto a index.html en el repo de GitHub Pages
 TITULARES = {                           # = config.TITULARES (regla de ajustes.titulares_de_equipo)
     "ultimas_semanas": 3,
+    "qb_ultimas_semanas": 1,
     "qb": ("QB", "attempts", 1),
     "otros": [("RB", "carries", 2), ("WR", "targets", 3), ("TE", "targets", 1)],
 }
@@ -606,12 +607,15 @@ def titulares_de_equipo(stats: pl.DataFrame, equipo: str, titulares: dict | None
     df = stats.filter(pl.col("team") == equipo)
     if len(df) == 0:
         return None, []
-    sem = sorted(df["week"].unique().to_list())[-t["ultimas_semanas"]:]
-    agg = df.filter(pl.col("week").is_in(sem)).group_by(["player_display_name", "position"]).agg(
-        pl.col("attempts").sum(), pl.col("carries").sum(), pl.col("targets").sum())
-    top = lambda pos, col, n: agg.filter(pl.col("position") == pos).sort(col, descending=True).head(n)["player_display_name"].to_list()
-    qb = (top(*t["qb"]) or [None])[0]
-    otros = [n for pos, col, cuantos in t["otros"] for n in top(pos, col, cuantos)]
+    semanas = sorted(df["week"].unique().to_list())
+
+    def top(pos, col, n, ventana):
+        agg = df.filter(pl.col("week").is_in(semanas[-ventana:])).group_by(["player_display_name", "position"]).agg(
+            pl.col("attempts").sum(), pl.col("carries").sum(), pl.col("targets").sum())
+        return agg.filter(pl.col("position") == pos).sort(col, descending=True).head(n)["player_display_name"].to_list()
+    # QB: su propia ventana (qb_ultimas_semanas; si la config no la trae, ultimas_semanas)
+    qb = (top(*t["qb"], t.get("qb_ultimas_semanas", t["ultimas_semanas"])) or [None])[0]
+    otros = [n for pos, col, cuantos in t["otros"] for n in top(pos, col, cuantos, t["ultimas_semanas"])]
     return qb, otros
 
 
