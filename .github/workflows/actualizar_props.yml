@@ -4,6 +4,7 @@ on:
   schedule:
     - cron: "0 11 * * *"     # diario a las 11:00 UTC (5:00 en la CDMX)
     - cron: "0 15 * * 0"     # domingo 15:00 UTC (9:00 CDMX): pronóstico, lesionados y LÍNEAS de mercado
+    - cron: "0 18 * * 3"     # miércoles 18:00 UTC (12:00 CDMX): LÍNEAS solo de los partidos antes del domingo
   workflow_dispatch:          # botón "Run workflow" en la pestaña Actions
     inputs:
       lineas:
@@ -14,6 +15,10 @@ on:
         description: 'Limitar partidos, ej. "KC" o "LA@KC,BUF" (vacío = todos los pendientes)'
         type: string
         default: ""
+      antes_del_domingo:
+        description: "Solo partidos antes del domingo (jueves, viernes, sábado), como la corrida del miércoles"
+        type: boolean
+        default: false
 
 permissions:
   contents: write             # para poder hacer commit del JSON
@@ -41,8 +46,10 @@ jobs:
 
       # Necesita estadios.csv y lineas_mercado.py en la raíz del repo (junto a actualizar_props.py).
       # Si nflverse, Open-Meteo o The Odds API fallan, el script sigue sin ese ajuste y lo anota en fuentes.
-      # Líneas de mercado SOLO el domingo 15:00 UTC y en la corrida manual (si se deja marcado "lineas"):
-      # la corrida diaria no gasta créditos y conserva las líneas del domingo si son de la misma semana.
+      # Líneas de mercado SOLO el domingo 15:00 UTC, el miércoles 18:00 UTC (solo partidos antes del domingo:
+      # ~10 créditos por semana) y en la corrida manual (si se deja marcado "lineas"). Créditos al mes:
+      # domingo ~352 + miércoles ~42 ≈ 394 de 500. La corrida diaria no gasta créditos y conserva las
+      # líneas de la misma semana.
       # La llave sale del secret ODDS_API_KEY (Settings → Secrets and variables → Actions); nunca se imprime.
       - name: Generar props_jugadores.json
         env:
@@ -51,12 +58,17 @@ jobs:
           HORARIO: ${{ github.event.schedule }}
           LINEAS_MANUAL: ${{ inputs.lineas }}
           LINEAS_PARTIDOS: ${{ inputs.lineas_partidos }}
+          ANTES_DOMINGO: ${{ inputs.antes_del_domingo }}
         run: |
-          if [ "$HORARIO" = "0 15 * * 0" ] || { [ "$EVENTO" = "workflow_dispatch" ] && [ "$LINEAS_MANUAL" = "true" ]; }; then
+          if [ "$HORARIO" = "0 18 * * 3" ]; then
+            python actualizar_props.py --lineas --lineas-antes-del-domingo
+          elif [ "$HORARIO" = "0 15 * * 0" ] || { [ "$EVENTO" = "workflow_dispatch" ] && [ "$LINEAS_MANUAL" = "true" ]; }; then
+            EXTRA=""
+            if [ "$ANTES_DOMINGO" = "true" ]; then EXTRA="--lineas-antes-del-domingo"; fi
             if [ -n "$LINEAS_PARTIDOS" ]; then
-              python actualizar_props.py --lineas --lineas-partidos "$LINEAS_PARTIDOS"
+              python actualizar_props.py --lineas $EXTRA --lineas-partidos "$LINEAS_PARTIDOS"
             else
-              python actualizar_props.py --lineas
+              python actualizar_props.py --lineas $EXTRA
             fi
           else
             python actualizar_props.py
@@ -73,4 +85,3 @@ jobs:
             git commit -m "Actualizar props_jugadores.json ($(date -u +'%Y-%m-%d'))"
             git push
           fi
-
