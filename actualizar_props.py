@@ -29,10 +29,13 @@ Uso:
     python actualizar_props.py --sin-semana-nflverse --sin-clima   # el JSON de antes, sin ajustes
     python actualizar_props.py --lineas                            # + líneas de The Odds API (gasta créditos)
     python actualizar_props.py --lineas --lineas-partidos KC,LA@SF # solo esos partidos
+    python actualizar_props.py --lineas --lineas-antes-del-domingo # solo jueves/viernes/sábado (miércoles)
 
 Líneas de mercado (18 dic, lineas_mercado.py, llave en la variable de entorno ODDS_API_KEY): llave nueva
 "lineas_mercado". Sin --lineas no se consulta, y si el JSON anterior trae líneas de la MISMA semana se
 conservan. Si la API falla o no hay llave, el JSON queda igual que sin líneas y se anota en fuentes.
+--lineas-antes-del-domingo (22 dic, corrida del miércoles): solo los partidos pendientes de la semana que se
+juegan ANTES de su domingo (jueves, viernes, sábado, Navidad), para cuidar los créditos; si no hay, no consulta.
 
 Si el JSON nuevo es igual al que ya existe (sin contar la llave "generado"), NO se reescribe:
 así GitHub Actions solo hace commit cuando hay datos nuevos (el pronóstico del clima cambia seguido).
@@ -145,13 +148,10 @@ CANDIDATOS_DEPTH = {
     "formacion": ("formation",),
 }
 OBLIGATORIAS_DEPTH = ("equipo", "nombre", "posicion", "rango")
-# Solo del robot: fecha de la última modificación del reporte de lesionados (aviso de reporte viejo y vigencia)
-CANDIDATOS_FECHA_REPORTE = ("date_modified", "last_modified")
-# Solo del robot (18 dic, regla de vigencia de bajas_reporte): un registro del reporte de la semana con fecha
-# de más de estos días ANTES del partido no está vigente (el reporte de una semana sale de miércoles a
-# sábado; 7 días = cabe un partido de lunes con reporte del miércoles anterior, no uno de otra semana).
-# Si esta regla pasa al proyecto, el valor va a config.py.
-DIAS_VIGENCIA_REPORTE = 7
+# Fecha de cada registro del reporte de lesionados (vigencia y aviso de reporte viejo)
+CANDIDATOS_FECHA_REPORTE = ("date_modified", "last_modified")    # = semana_nflverse.CANDIDATOS_FECHA_REPORTE
+# Un registro del reporte con fecha de más de estos días ANTES del partido no está vigente (bajas_reporte)
+DIAS_VIGENCIA_REPORTE = 7               # = config.SEMANA_NFLVERSE["dias_vigencia_reporte"]
 
 # ---- COPIA de analisis/clima_pronostico.py (constantes de formato) ----
 URL_OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
@@ -171,6 +171,7 @@ PROPS_POR_POSICION = {"QB": ("att", "cmp", "pyd", "ptd", "int", "car", "ryd"),
                       "WR": ("tgt", "rec", "recyd", "rectd"),
                       "TE": ("tgt", "rec", "recyd", "rectd")}
 LLAVE_LINEAS = "lineas_mercado"          # líneas de The Odds API (lineas_mercado.py), solo con --lineas
+DIA_DOMINGO = 6                          # date.weekday(): lunes 0 … domingo 6 (formato, no se calibra)
 LLAVE_AJUSTES = "ajustes_semana"
 # 18 dic: clima_aplicado y qb_cambio son verdadero/falso (los lee index.html); los textos van en
 # clima_detalle y nota. qb_semana / jugador_fuera / companero_fuera quedan vacíos ("") cuando no aplica.
@@ -269,7 +270,7 @@ def partidos_proximos(cal: pl.DataFrame, semana: int | None) -> list[dict]:
 
 # ===========================================================================
 # COPIA de semana_nflverse.py: QB1 de la semana (depth chart) y bajas del reporte oficial
-# (normalizar_nombre, _mapa, bajas_semana, qb_semana, semana_para_props). Si cambias allá, cambia aquí.
+# (normalizar_nombre, _mapa, qb_semana, bajas_reporte, semana_para_props). Si cambias allá, cambia aquí.
 # ===========================================================================
 
 def normalizar_nombre(nombre) -> str:
@@ -291,23 +292,6 @@ def _mapa(df: pl.DataFrame, candidatos: dict, obligatorias, que: str) -> dict:
         raise ValueError(f"a {que} de nflverse le faltan columnas: "
                          + ", ".join(f"{c} ({' / '.join(candidatos[c])})" for c in faltan))
     return mapa
-
-
-def bajas_semana(lesiones: pl.DataFrame | None, equipo: str, semana) -> list[dict] | None:
-    """[{nombre, pid, estatus}] con estatus de baja en el reporte de ESA semana; [] sin bajas;
-    None = nflverse no trae ningún reporte de esa semana (de ningún equipo)."""
-    if lesiones is None or lesiones.height == 0 or semana is None:
-        return None
-    m = _mapa(lesiones, CANDIDATOS_LESIONES, OBLIGATORIAS_LESIONES, "los lesionados")
-    df = lesiones
-    if "tipo" in m:
-        df = df.filter(pl.col(m["tipo"]) == TIPO_PARTIDO)
-    df = df.filter(pl.col(m["semana"]).cast(pl.Int64, strict=False) == int(semana))
-    if df.height == 0:
-        return None
-    df = df.filter((pl.col(m["equipo"]) == equipo) & pl.col(m["estatus"]).is_in(sorted(ESTATUS_BAJA)))
-    return [{"nombre": r[m["nombre"]], "pid": r[m["pid"]] if "pid" in m else None, "estatus": r[m["estatus"]]}
-            for r in df.to_dicts()]
 
 
 def qb_semana(depth: pl.DataFrame | None, equipo: str, semana, fecha_partido=None,
@@ -345,8 +329,8 @@ def qb_semana(depth: pl.DataFrame | None, equipo: str, semana, fecha_partido=Non
 
 def bajas_reporte(lesiones: pl.DataFrame | None, equipo: str, semana, fecha_partido=None,
                   dias_vigencia: int = DIAS_VIGENCIA_REPORTE) -> tuple[list[dict] | None, list[str]]:
-    """Solo del robot (18 dic). Como bajas_semana, pero con la FECHA del reporte de cada baja y dos reglas
-    de vigencia (sin columna de fecha no cambian nada: da lo mismo que bajas_semana):
+    """COPIA de semana_nflverse.bajas_reporte (el proyecto es la fuente; tests/test_robot_ajustes.py revisa que
+    den lo mismo). Bajas VIGENTES del equipo en el reporte de ESA semana, con estatus y fecha:
       1) si un jugador tiene varios registros en la semana, manda el MÁS RECIENTE: si lo pasaron de Out a
          Questionable, ya no es baja;
       2) un registro con fecha de más de `dias_vigencia` días antes del partido no está vigente (un registro
@@ -389,10 +373,9 @@ def bajas_reporte(lesiones: pl.DataFrame | None, equipo: str, semana, fecha_part
 
 def semana_para_props(depth, lesiones, partidos: list[dict], semana,
                       dias_max: int = DIAS_MAX_DEPTH, dias_vigencia: int = DIAS_VIGENCIA_REPORTE) -> tuple[dict, list]:
-    """{EQUIPO: {"qb", "hay_reporte", "fuera_pids", "fuera_nombres"}} de los equipos de `semana` y avisos.
-    Igual que semana_nflverse.semana_para_props, con tres cosas del robot: las bajas salen de bajas_reporte
-    (registro más reciente y vigencia por fecha), pasan por estatus_vigentes (regla de ajustes.py) y se
-    agrega "fuera_detalle" = [{nombre, pid, estatus, fecha}] para las columnas jugador_fuera / companero_fuera."""
+    """COPIA de semana_nflverse.semana_para_props: {EQUIPO: {"qb", "hay_reporte", "fuera_pids", "fuera_nombres",
+    "fuera_detalle"}} de los equipos de `semana` y avisos. Lo único extra del robot: las bajas pasan además por
+    bajas_vigentes (regreso estimado; hoy no descarta a nadie porque nflverse no trae esa columna)."""
     out, sin_depth, sin_reporte, descartados = {}, [], [], []
     for p in partidos:
         if p.get("semana") != semana:
@@ -444,7 +427,7 @@ def estatus_vigentes(filas_lesiones, fecha_partido) -> tuple[dict, list]:
 
 
 def bajas_vigentes(fuera: list[dict], fecha_partido) -> list[dict]:
-    """Solo del robot: pasa las bajas de bajas_semana por estatus_vigentes. El reporte semanal de nflverse
+    """Solo del robot: pasa las bajas de bajas_reporte por estatus_vigentes. El reporte semanal de nflverse
     no trae regreso estimado, así que hoy no descarta a nadie; la regla queda lista si algún día lo trae
     (columna regreso_estimado en las filas)."""
     filas = [{"jugador": j["nombre"], "estatus": j["estatus"], "regreso_estimado": j.get("regreso_estimado")}
@@ -823,13 +806,15 @@ def generar(ruta=SALIDA, n_temporadas: int = TEMPORADAS, temporada_actual: int |
             ahora: datetime | None = None, descargar_stats=None, descargar_calendario=None,
             forzar: bool = False, semana_nflverse: bool = True, clima: bool = True, semana: int | None = None,
             descargar_depth=None, descargar_lesiones=None, obtener_clima=None, ruta_estadios=ESTADIOS,
-            lineas: bool = False, lineas_partidos=None, llave_odds: str | None = None, descargar_odds=None) -> dict:
+            lineas: bool = False, lineas_partidos=None, llave_odds: str | None = None, descargar_odds=None,
+            lineas_antes_domingo: bool = False) -> dict:
     """Descarga, arma y (si cambió) escribe el JSON. descargar_* / obtener_clima: para pruebas sin internet.
     semana_nflverse / clima: ajustes de la semana (False los dos = el JSON de antes, sin "ajustes_semana").
     semana: semana de los ajustes (por defecto, la semana actual del calendario).
     lineas: consulta The Odds API (gasta créditos; la llave sale de ODDS_API_KEY). Sin lineas, si el JSON
     anterior ya trae lineas_mercado de la MISMA semana, se conservan (la corrida diaria no gasta créditos).
-    lineas_partidos: ["KC", "LA@KC"] para limitar los partidos consultados."""
+    lineas_partidos: ["KC", "LA@KC"] para limitar los partidos consultados.
+    lineas_antes_domingo: con lineas, solo los partidos pendientes antes del domingo de la semana (miércoles)."""
     necesita_nfl = (temporada_actual is None or descargar_stats is None or descargar_calendario is None
                     or (semana_nflverse and (descargar_depth is None or descargar_lesiones is None)))
     if necesita_nfl:
@@ -878,14 +863,20 @@ def generar(ruta=SALIDA, n_temporadas: int = TEMPORADAS, temporada_actual: int |
 
     # Líneas de mercado (The Odds API): si algo falla, el JSON queda igual que sin ellas y se anota en fuentes
     if lineas:
-        pendientes = [{"local": p["home_team"], "visitante": p["away_team"]} for p in cal.filter(
-            (pl.col("game_type") == TIPO_PARTIDO) & (pl.col("week") == sem) & pl.col("home_score").is_null()).to_dicts()]
-        try:
-            lm, estado = lineas_mercado.obtener_lineas(pendientes, datos["jugadores"], llave=llave_odds,
-                                                      limitar=lineas_partidos,
-                                                      descargar=descargar_odds or lineas_mercado.descargar)
-        except Exception as e:        # obtener_lineas no debería lanzar; por si acaso, sin texto que traiga la llave
-            lm, estado = None, f"falló ({type(e).__name__}): sin líneas de mercado"
+        de_la_semana = cal.filter((pl.col("game_type") == TIPO_PARTIDO) & (pl.col("week") == sem)).to_dicts()
+        # El domingo se calcula con TODOS los partidos de la semana (también los ya jugados)
+        elegidos = partidos_antes_del_domingo(de_la_semana) if lineas_antes_domingo else de_la_semana
+        pendientes = [{"local": p["home_team"], "visitante": p["away_team"]} for p in elegidos
+                      if p.get("home_score") is None]
+        if lineas_antes_domingo and not pendientes:
+            lm, estado = None, "ningún partido pendiente antes del domingo: no se consultó (0 créditos)"
+        else:
+            try:
+                lm, estado = lineas_mercado.obtener_lineas(pendientes, datos["jugadores"], llave=llave_odds,
+                                                          limitar=lineas_partidos,
+                                                          descargar=descargar_odds or lineas_mercado.descargar)
+            except Exception as e:    # obtener_lineas no debería lanzar; por si acaso, sin texto que traiga la llave
+                lm, estado = None, f"falló ({type(e).__name__}): sin líneas de mercado"
         fuentes["lineas_mercado"] = estado
         if lm is not None:
             datos[LLAVE_LINEAS] = {"semana": sem, **lm, "estado": estado}
@@ -905,6 +896,20 @@ def generar(ruta=SALIDA, n_temporadas: int = TEMPORADAS, temporada_actual: int |
             "partidos": len(datos["partidos"]), "semana_ajustes": aj.get("semana"),
             "filas_ajustes": len(aj.get("filas", [])), "fuentes": fuentes,
             "avisos": aj.get("avisos", []), "filas_lineas": len(datos.get(LLAVE_LINEAS, {}).get("filas", []))}
+
+
+def partidos_antes_del_domingo(partidos: list[dict]) -> list[dict]:
+    """Los partidos de UNA semana que se juegan antes de su domingo (jueves, viernes, sábado, Navidad).
+    El domingo de la semana = el primer domingo desde el partido más temprano (la semana va de jueves a lunes),
+    así el partido del lunes nunca cuenta como "antes". Partidos sin fecha: no cuentan."""
+    def fecha(p):
+        return date.fromisoformat(str(p["gameday"])[:10]) if p.get("gameday") else None
+    fechas = [f for f in map(fecha, partidos) if f]
+    if not fechas:
+        return []
+    inicio = min(fechas)
+    domingo = inicio + timedelta(days=(DIA_DOMINGO - inicio.weekday()) % 7)
+    return [p for p in partidos if fecha(p) and fecha(p) < domingo]
 
 
 def _lineas_previas(ruta, semana):
@@ -929,11 +934,16 @@ def main(argv=None):
                    help=f"consulta líneas de mercado en The Odds API (gasta créditos; llave en {lineas_mercado.VARIABLE_LLAVE})")
     p.add_argument("--lineas-partidos", default=None,
                    help='limita los partidos de --lineas: "KC" (equipo) o "LA@KC" (visitante@local), separados por coma')
+    p.add_argument("--lineas-antes-del-domingo", action="store_true",
+                   help="con --lineas: solo los partidos pendientes antes del domingo de la semana "
+                        "(jueves, viernes, sábado; corrida del miércoles)")
     a = p.parse_args(argv)
+    if a.lineas_antes_del_domingo and not a.lineas:
+        p.error("--lineas-antes-del-domingo va junto con --lineas")
     limitar = [t.strip().upper() for t in (a.lineas_partidos or "").split(",") if t.strip()] or None
     r = generar(a.salida, a.temporadas, forzar=a.forzar, semana=a.semana,
                 semana_nflverse=not a.sin_semana_nflverse, clima=not a.sin_clima,
-                lineas=a.lineas, lineas_partidos=limitar)
+                lineas=a.lineas, lineas_partidos=limitar, lineas_antes_domingo=a.lineas_antes_del_domingo)
     estado = "actualizado" if r["cambio"] else "sin cambios (no se reescribió)"
     print(f"{r['ruta']}: {estado}")
     print(f"Temporadas {r['temporadas']} · semana actual {r['semana_actual']} · "
